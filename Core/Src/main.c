@@ -22,7 +22,10 @@
 
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
+#include "bno055.h"
+#if DEBUG_MODE
 #include "bno055_test.h"
+#endif
 
 /* USER CODE END Includes */
 
@@ -48,20 +51,13 @@ I2C_HandleTypeDef hi2c1;
 
 /* USER CODE BEGIN PV */
 
-/* Live Watch result. data_count gives the number of usable bytes in data. */
 volatile HAL_StatusTypeDef bno055_init_status = HAL_BUSY;
-volatile uint8_t data[BNO055_TEST_BUFFER_SIZE];
+#if !DEBUG_MODE
+/* Live Watch retains the last complete sample. A zero count marks a failed read. */
+volatile uint8_t data[BNO055_ACC_BYTE_COUNT];
 volatile uint8_t data_count;
-volatile uint8_t valid_axes; /* Bits 0, 1 and 2 indicate available X, Y and Z data. */
-volatile uint16_t firmware_version;
-volatile bool firmware_valid;
 volatile int16_t rawx, rawy, rawz;
 volatile float ax, ay, az; /* Acceleration in m/s^2. */
-volatile bool stationary_check_enabled;
-volatile uint32_t suspicious_data_count;
-#if DEBUG_MODE
-/* UINT16_MAX means that no test has run yet. */
-volatile uint16_t active_testmode = UINT16_MAX;
 #endif
 
 /* USER CODE END PV */
@@ -76,77 +72,30 @@ static void MX_I2C1_Init(void);
 
 /* Private user code ---------------------------------------------------------*/
 /* USER CODE BEGIN 0 */
-static void InvalidateBNO055Sample(void)
+#if !DEBUG_MODE
+static void AcquireAcceleration(void)
 {
+  uint8_t bytes[BNO055_ACC_BYTE_COUNT];
+  HAL_StatusTypeDef status = BNO055_ReadAccelerometer(&hi2c1, bytes);
   data_count = 0;
-  valid_axes = 0;
-  firmware_valid = false;
-}
-
-static void PollBNO055(void)
-{
-  if (bno055_init_status != HAL_OK)
+  if (status != HAL_OK)
   {
     return;
   }
 
-  uint8_t bytes[BNO055_TEST_BUFFER_SIZE];
-#if DEBUG_MODE
-  /* Use one debugger selection for the entire polling iteration. */
-  const uint8_t selected_test = testmode;
-  if (active_testmode != selected_test)
-  {
-    /* Start each test with fresh counters and invalidate the old result. */
-    InvalidateBNO055Sample();
-    BNO055_ResetI2CDiagnostics();
-    suspicious_data_count = 0;
-    active_testmode = selected_test;
-  }
-  const BNO055_TestResult result = BNO055_RunTest(&hi2c1, selected_test, bytes);
-#else
-  BNO055_TestResult result = {0};
-  if (BNO055_ReadAccelerometer(&hi2c1, bytes) == HAL_OK)
-  {
-    result.byte_count = BNO055_ACC_BYTE_COUNT;
-    result.valid_axes = BNO055_AXES_XYZ;
-  }
-#endif
-
-  /* Keep the previous result visible until its replacement is ready. */
-  InvalidateBNO055Sample();
   for (uint8_t i = 0; i < sizeof(data); ++i)
   {
-    data[i] = i < result.byte_count ? bytes[i] : 0;
+    data[i] = bytes[i];
   }
-
-  const bool has_xyz = result.valid_axes == BNO055_AXES_XYZ;
-  const bool has_z = (result.valid_axes & BNO055_AXIS_Z) != 0;
-  /* A Z-only test puts Z at byte 0. An XYZ read puts it at byte 4. */
-  rawx = has_xyz ? BNO055_DecodeAxis(&bytes[0]) : 0;
-  rawy = has_xyz ? BNO055_DecodeAxis(&bytes[2]) : 0;
-  rawz = has_z ? BNO055_DecodeAxis(&bytes[has_xyz ? 4 : 0]) : 0;
+  rawx = BNO055_DecodeAxis(&bytes[0]);
+  rawy = BNO055_DecodeAxis(&bytes[2]);
+  rawz = BNO055_DecodeAxis(&bytes[4]);
   ax = BNO055_AccelerationToMps2(rawx);
   ay = BNO055_AccelerationToMps2(rawy);
   az = BNO055_AccelerationToMps2(rawz);
-
-  /* Enable only for a stationary sensor with a vertical Z axis.
-   * This flags unusual samples for inspection and keeps the received bytes. */
-  if (stationary_check_enabled && has_z)
-  {
-    float z = az;
-    float magnitude = z < 0.0f ? -z : z;
-    if (magnitude < 7.0f || magnitude > 12.0f)
-    {
-      ++suspicious_data_count;
-    }
-  }
-
-  /* Publish the validity markers after updating the data they describe. */
-  firmware_version = result.firmware_version;
-  firmware_valid = result.firmware_valid;
-  valid_axes = result.valid_axes;
-  data_count = result.byte_count;
+  data_count = sizeof(data);
 }
+#endif
 
 /* USER CODE END 0 */
 
@@ -192,7 +141,15 @@ int main(void)
     /* USER CODE END WHILE */
 
     /* USER CODE BEGIN 3 */
-    PollBNO055();
+    /* Leave initialization failures visible in Live Watch and skip acquisition. */
+    if (bno055_init_status == HAL_OK)
+    {
+#if DEBUG_MODE
+      BNO055_RunTest(&hi2c1);
+#else
+      AcquireAcceleration();
+#endif
+    }
     HAL_Delay(BNO055_POLL_DELAY_MS);
   }
   /* USER CODE END 3 */

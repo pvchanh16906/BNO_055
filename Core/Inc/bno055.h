@@ -21,9 +21,7 @@ enum
   BNO055_PAGE_0 = 0x00,
   BNO055_MODE_CONFIG = 0x00,
   BNO055_MODE_ACCMAG = 0x04,
-  BNO055_ACC_BYTE_COUNT = 6,
-  BNO055_AXIS_Z = 1U << 2,
-  BNO055_AXES_XYZ = 0x07
+  BNO055_ACC_BYTE_COUNT = 6
 };
 
 /* Last HAL result and counts of individual I2C transactions. */

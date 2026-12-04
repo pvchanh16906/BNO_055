@@ -42,11 +42,14 @@ target_link_directories(${CMAKE_PROJECT_NAME} PRIVATE
     # Add user defined library search paths
 )
 
-# Add sources to executable
+# DEBUG_MODE selects hardware tests independently of the CMake build type.
+option(DEBUG_MODE "Run the BNO055 hardware tests selected in the debugger" ON)
 target_sources(${CMAKE_PROJECT_NAME} PRIVATE
     Core/Src/bno055.c
-    Core/Src/bno055_test.c
 )
+if(DEBUG_MODE)
+    target_sources(${CMAKE_PROJECT_NAME} PRIVATE Core/Src/bno055_test.c)
+endif()
 
 # Add include paths
 target_include_directories(${CMAKE_PROJECT_NAME} PRIVATE
@@ -54,7 +57,6 @@ target_include_directories(${CMAKE_PROJECT_NAME} PRIVATE
 )
 
 # Add project symbols (macros)
-option(DEBUG_MODE "Run the BNO055 hardware tests selected in the debugger" ON)
 target_compile_definitions(${CMAKE_PROJECT_NAME} PRIVATE
     DEBUG_MODE=$<BOOL:${DEBUG_MODE}>
 )
