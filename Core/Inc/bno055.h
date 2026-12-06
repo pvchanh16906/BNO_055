@@ -11,6 +11,7 @@ enum
   BNO055_REG_ACC_X_LSB = 0x08,
   BNO055_REG_ACC_Z_LSB = 0x0C,
   BNO055_REG_ACC_Z_MSB = 0x0D,
+  BNO055_REG_GYR_X_LSB = 0x14,
   BNO055_REG_UNIT_SEL = 0x3B,
   BNO055_REG_OPR_MODE = 0x3D,
   BNO055_REG_PWR_MODE = 0x3E,
@@ -21,7 +22,9 @@ enum
   BNO055_PAGE_0 = 0x00,
   BNO055_MODE_CONFIG = 0x00,
   BNO055_MODE_ACCMAG = 0x04,
-  BNO055_ACC_BYTE_COUNT = 6
+  BNO055_MODE_ACCGYRO = 0x05,
+  BNO055_ACC_BYTE_COUNT = 6,
+  BNO055_GYRO_BYTE_COUNT = 6
 };
 
 /* Last HAL result and counts of individual I2C transactions. */
@@ -40,6 +43,9 @@ HAL_StatusTypeDef BNO055_Init(I2C_HandleTypeDef *i2c, uint8_t operating_mode);
 /* Read consecutive bytes starting at reg on the currently selected page. */
 HAL_StatusTypeDef BNO055_ReadRegisters(I2C_HandleTypeDef *i2c, uint8_t reg,
                                      uint8_t *buffer, uint16_t length);
+/* Start a read with a persistent buffer after checking that I2C is ready and idle. */
+HAL_StatusTypeDef BNO055_ReadRegistersIT(I2C_HandleTypeDef *i2c, uint8_t reg,
+                                       uint8_t *buffer, uint16_t length);
 HAL_StatusTypeDef BNO055_WriteRegister(I2C_HandleTypeDef *i2c, uint8_t reg, uint8_t value);
 HAL_StatusTypeDef BNO055_SelectPage(I2C_HandleTypeDef *i2c, uint8_t page);
 
@@ -49,10 +55,14 @@ HAL_StatusTypeDef BNO055_ReadFirmwareVersion(I2C_HandleTypeDef *i2c,
                                            uint8_t bytes[2], uint16_t *version);
 HAL_StatusTypeDef BNO055_ReadAccelerometer(I2C_HandleTypeDef *i2c,
                                           uint8_t data[BNO055_ACC_BYTE_COUNT]);
+HAL_StatusTypeDef BNO055_ReadGyroscope(I2C_HandleTypeDef *i2c,
+                                      uint8_t data[BNO055_GYRO_BYTE_COUNT]);
 
 /* Decode one signed axis value stored low byte first. */
 int16_t BNO055_DecodeAxis(const uint8_t bytes[2]);
 float BNO055_AccelerationToMps2(int16_t raw);
+float BNO055_AngularVelocityToDps(int16_t raw);
 void BNO055_ResetI2CDiagnostics(void);
+void BNO055_RecordI2CResult(HAL_StatusTypeDef status, uint32_t error_code);
 
 #endif

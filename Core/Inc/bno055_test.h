@@ -12,7 +12,9 @@ typedef enum
   BNO055_TEST_Z_MSB = 4,
   BNO055_TEST_Z_SINGLE_BYTES = 5,
   BNO055_TEST_ACC_SINGLE_BYTES = 6,
-  BNO055_TEST_CONFIGURATION = 7
+  BNO055_TEST_CONFIGURATION = 7,
+  BNO055_TEST_GYRO_BURST_6 = 8,
+  BNO055_TEST_GYRO_SINGLE_BYTES = 9
 } BNO055_TestMode;
 
 /* Write a test ID from the debugger. The next polling iteration uses it. */

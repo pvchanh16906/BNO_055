@@ -19,6 +19,8 @@ volatile uint16_t firmware_version;
 volatile bool firmware_valid;
 volatile int16_t rawx, rawy, rawz;
 volatile float ax, ay, az;
+volatile int16_t raw_wx, raw_wy, raw_wz;
+volatile float wx, wy, wz;
 volatile uint8_t valid_axes;
 volatile bool stationary_check_enabled;
 volatile uint32_t suspicious_data_count;
@@ -74,7 +76,7 @@ static uint8_t ReadTestData(I2C_HandleTypeDef *i2c, uint8_t selected_test,
       status = BNO055_ReadAccelerometer(i2c, bytes);
       break;
     case BNO055_TEST_ACC_BURST_8:
-      /* The last two bytes come from the magnetometer X registers. */
+      /* The last two bytes address magnetometer X, which is inactive in ACCGYRO. */
       count = TEST_BUFFER_SIZE;
       status = BNO055_ReadRegisters(i2c, BNO055_REG_ACC_X_LSB, bytes, count);
       break;
@@ -98,6 +100,14 @@ static uint8_t ReadTestData(I2C_HandleTypeDef *i2c, uint8_t selected_test,
     case BNO055_TEST_CONFIGURATION:
       count = sizeof(configuration_registers);
       status = ReadConfiguration(i2c, bytes);
+      break;
+    case BNO055_TEST_GYRO_BURST_6:
+      count = BNO055_GYRO_BYTE_COUNT;
+      status = BNO055_ReadGyroscope(i2c, bytes);
+      break;
+    case BNO055_TEST_GYRO_SINGLE_BYTES:
+      count = BNO055_GYRO_BYTE_COUNT;
+      status = ReadSingleBytes(i2c, BNO055_REG_GYR_X_LSB, bytes, count);
       break;
     default:
       return 0;
@@ -172,5 +182,22 @@ void BNO055_RunTest(I2C_HandleTypeDef *i2c)
   firmware_version = version;
   firmware_valid = selected_test == BNO055_TEST_FIRMWARE && count != 0;
   PublishAcceleration(selected_test, bytes, count);
+
+  const bool gyro_test = selected_test == BNO055_TEST_GYRO_BURST_6 ||
+                         selected_test == BNO055_TEST_GYRO_SINGLE_BYTES;
+  if (gyro_test && count == BNO055_GYRO_BYTE_COUNT)
+  {
+    raw_wx = BNO055_DecodeAxis(&bytes[0]);
+    raw_wy = BNO055_DecodeAxis(&bytes[2]);
+    raw_wz = BNO055_DecodeAxis(&bytes[4]);
+    wx = BNO055_AngularVelocityToDps(raw_wx);
+    wy = BNO055_AngularVelocityToDps(raw_wy);
+    wz = BNO055_AngularVelocityToDps(raw_wz);
+  }
+  else
+  {
+    raw_wx = raw_wy = raw_wz = 0;
+    wx = wy = wz = 0.0f;
+  }
   data_count = count;
 }

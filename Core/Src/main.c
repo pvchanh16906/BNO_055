@@ -18,7 +18,6 @@
 /* USER CODE END Header */
 /* Includes ------------------------------------------------------------------*/
 #include "main.h"
-#include <stdint.h>
 
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
@@ -36,9 +35,6 @@
 
 /* Private define ------------------------------------------------------------*/
 /* USER CODE BEGIN PD */
-/* Delay between polling iterations, in addition to the I2C transfer time. */
-#define BNO055_POLL_DELAY_MS 10U
-
 /* USER CODE END PD */
 
 /* Private macro -------------------------------------------------------------*/
@@ -48,16 +44,46 @@
 
 /* Private variables ---------------------------------------------------------*/
 I2C_HandleTypeDef hi2c1;
+DMA_HandleTypeDef hdma_i2c1_rx;
+
+TIM_HandleTypeDef htim1;
+
+UART_HandleTypeDef huart1;
 
 /* USER CODE BEGIN PV */
 
 volatile HAL_StatusTypeDef bno055_init_status = HAL_BUSY;
-#if !DEBUG_MODE
-/* Live Watch retains the last complete sample. A zero count marks a failed read. */
+#if DEBUG_MODE
+static volatile uint32_t bno055_timer_ticks;
+#else
+enum
+{
+  IMU_GYRO_OFFSET = BNO055_REG_GYR_X_LSB - BNO055_REG_ACC_X_LSB,
+  IMU_BURST_SIZE = IMU_GYRO_OFFSET + BNO055_GYRO_BYTE_COUNT,
+  IMU_READ_TIMEOUT_MS = 30
+};
+
+typedef enum
+{
+  IMU_IDLE,
+  IMU_READING,
+  IMU_RECOVERY_PENDING
+} ImuAcquisitionState;
+
+static uint8_t imu_rx_buffer[IMU_BURST_SIZE];
+static uint32_t imu_started_ms;
+static volatile ImuAcquisitionState imu_state;
+volatile uint32_t imu_sample_count, imu_skipped_ticks, imu_timeout_count;
+
+/* Keep the last complete values visible. Zero counts mark a failed read. */
 volatile uint8_t data[BNO055_ACC_BYTE_COUNT];
 volatile uint8_t data_count;
 volatile int16_t rawx, rawy, rawz;
 volatile float ax, ay, az; /* Acceleration in m/s^2. */
+
+volatile uint8_t gyro_data_count;
+volatile int16_t raw_wx, raw_wy, raw_wz;
+volatile float wx, wy, wz; /* Angular velocity in degrees/s. */
 #endif
 
 /* USER CODE END PV */
@@ -65,7 +91,10 @@ volatile float ax, ay, az; /* Acceleration in m/s^2. */
 /* Private function prototypes -----------------------------------------------*/
 void SystemClock_Config(void);
 static void MX_GPIO_Init(void);
+static void MX_DMA_Init(void);
 static void MX_I2C1_Init(void);
+static void MX_TIM1_Init(void);
+static void MX_USART1_UART_Init(void);
 /* USER CODE BEGIN PFP */
 
 /* USER CODE END PFP */
@@ -73,27 +102,28 @@ static void MX_I2C1_Init(void);
 /* Private user code ---------------------------------------------------------*/
 /* USER CODE BEGIN 0 */
 #if !DEBUG_MODE
-static void AcquireAcceleration(void)
+static void FailImuRead(HAL_StatusTypeDef status, uint32_t error_code)
 {
-  uint8_t bytes[BNO055_ACC_BYTE_COUNT];
-  HAL_StatusTypeDef status = BNO055_ReadAccelerometer(&hi2c1, bytes);
   data_count = 0;
-  if (status != HAL_OK)
-  {
-    return;
-  }
+  gyro_data_count = 0;
+  BNO055_RecordI2CResult(status, error_code);
+  imu_state = status == HAL_TIMEOUT || HAL_I2C_GetState(&hi2c1) != HAL_I2C_STATE_READY
+                ? IMU_RECOVERY_PENDING : IMU_IDLE;
+}
 
-  for (uint8_t i = 0; i < sizeof(data); ++i)
+static void RecoverImuI2C(void)
+{
+  /* Quiesce the timed-out transaction before allowing TIM1 to reuse the buffer. */
+  HAL_NVIC_DisableIRQ(I2C1_EV_IRQn);
+  HAL_NVIC_DisableIRQ(I2C1_ER_IRQn);
+  if (HAL_I2C_DeInit(&hi2c1) != HAL_OK)
   {
-    data[i] = bytes[i];
+    Error_Handler();
   }
-  rawx = BNO055_DecodeAxis(&bytes[0]);
-  rawy = BNO055_DecodeAxis(&bytes[2]);
-  rawz = BNO055_DecodeAxis(&bytes[4]);
-  ax = BNO055_AccelerationToMps2(rawx);
-  ay = BNO055_AccelerationToMps2(rawy);
-  az = BNO055_AccelerationToMps2(rawz);
-  data_count = sizeof(data);
+  HAL_NVIC_ClearPendingIRQ(I2C1_EV_IRQn);
+  HAL_NVIC_ClearPendingIRQ(I2C1_ER_IRQn);
+  MX_I2C1_Init();
+  imu_state = IMU_IDLE;
 }
 #endif
 
@@ -128,10 +158,25 @@ int main(void)
 
   /* Initialize all configured peripherals */
   MX_GPIO_Init();
+  MX_DMA_Init();
   MX_I2C1_Init();
+  MX_TIM1_Init();
+  MX_USART1_UART_Init();
   /* USER CODE BEGIN 2 */
-  /* Use ACCMAG so the accelerometer and magnetometer are active. */
-  bno055_init_status = BNO055_Init(&hi2c1, BNO055_MODE_ACCMAG);
+#if DEBUG_MODE
+  uint32_t last_sample_tick = 0;
+#endif
+  /* Enable the accelerometer and gyroscope in non-fusion mode. */
+  bno055_init_status = BNO055_Init(&hi2c1, BNO055_MODE_ACCGYRO);
+  if (bno055_init_status == HAL_OK)
+  {
+    /* Discard the update flag set while loading the timer prescaler. */
+    __HAL_TIM_CLEAR_FLAG(&htim1, TIM_FLAG_UPDATE);
+    if (HAL_TIM_Base_Start_IT(&htim1) != HAL_OK)
+    {
+      Error_Handler();
+    }
+  }
   /* USER CODE END 2 */
 
   /* Infinite loop */
@@ -141,16 +186,20 @@ int main(void)
     /* USER CODE END WHILE */
 
     /* USER CODE BEGIN 3 */
-    /* Leave initialization failures visible in Live Watch and skip acquisition. */
-    if (bno055_init_status == HAL_OK)
-    {
 #if DEBUG_MODE
+    const uint32_t sample_tick = bno055_timer_ticks;
+    if (sample_tick != last_sample_tick)
+    {
+      /* Coalesce elapsed ticks into one read and keep blocking I2C in main. */
+      last_sample_tick = sample_tick;
       BNO055_RunTest(&hi2c1);
-#else
-      AcquireAcceleration();
-#endif
     }
-    HAL_Delay(BNO055_POLL_DELAY_MS);
+#else
+    if (imu_state == IMU_RECOVERY_PENDING)
+    {
+      RecoverImuI2C();
+    }
+#endif
   }
   /* USER CODE END 3 */
 }
@@ -170,7 +219,9 @@ void SystemClock_Config(void)
   RCC_OscInitStruct.OscillatorType = RCC_OSCILLATORTYPE_HSI;
   RCC_OscInitStruct.HSIState = RCC_HSI_ON;
   RCC_OscInitStruct.HSICalibrationValue = RCC_HSICALIBRATION_DEFAULT;
-  RCC_OscInitStruct.PLL.PLLState = RCC_PLL_NONE;
+  RCC_OscInitStruct.PLL.PLLState = RCC_PLL_ON;
+  RCC_OscInitStruct.PLL.PLLSource = RCC_PLLSOURCE_HSI_DIV2;
+  RCC_OscInitStruct.PLL.PLLMUL = RCC_PLL_MUL16;
   if (HAL_RCC_OscConfig(&RCC_OscInitStruct) != HAL_OK)
   {
     Error_Handler();
@@ -180,12 +231,12 @@ void SystemClock_Config(void)
   */
   RCC_ClkInitStruct.ClockType = RCC_CLOCKTYPE_HCLK|RCC_CLOCKTYPE_SYSCLK
                               |RCC_CLOCKTYPE_PCLK1|RCC_CLOCKTYPE_PCLK2;
-  RCC_ClkInitStruct.SYSCLKSource = RCC_SYSCLKSOURCE_HSI;
+  RCC_ClkInitStruct.SYSCLKSource = RCC_SYSCLKSOURCE_PLLCLK;
   RCC_ClkInitStruct.AHBCLKDivider = RCC_SYSCLK_DIV1;
-  RCC_ClkInitStruct.APB1CLKDivider = RCC_HCLK_DIV1;
+  RCC_ClkInitStruct.APB1CLKDivider = RCC_HCLK_DIV2;
   RCC_ClkInitStruct.APB2CLKDivider = RCC_HCLK_DIV1;
 
-  if (HAL_RCC_ClockConfig(&RCC_ClkInitStruct, FLASH_LATENCY_0) != HAL_OK)
+  if (HAL_RCC_ClockConfig(&RCC_ClkInitStruct, FLASH_LATENCY_2) != HAL_OK)
   {
     Error_Handler();
   }
@@ -226,6 +277,126 @@ static void MX_I2C1_Init(void)
 }
 
 /**
+  * @brief TIM1 Initialization Function
+  * @param None
+  * @retval None
+  */
+static void MX_TIM1_Init(void)
+{
+
+  /* USER CODE BEGIN TIM1_Init 0 */
+
+  /* USER CODE END TIM1_Init 0 */
+
+  TIM_MasterConfigTypeDef sMasterConfig = {0};
+  TIM_OC_InitTypeDef sConfigOC = {0};
+  TIM_BreakDeadTimeConfigTypeDef sBreakDeadTimeConfig = {0};
+
+  /* USER CODE BEGIN TIM1_Init 1 */
+
+  /* USER CODE END TIM1_Init 1 */
+  htim1.Instance = TIM1;
+  htim1.Init.Prescaler = 0;
+  htim1.Init.CounterMode = TIM_COUNTERMODE_UP;
+  htim1.Init.Period = 65535;
+  htim1.Init.ClockDivision = TIM_CLOCKDIVISION_DIV1;
+  htim1.Init.RepetitionCounter = 0;
+  htim1.Init.AutoReloadPreload = TIM_AUTORELOAD_PRELOAD_DISABLE;
+  if (HAL_TIM_OC_Init(&htim1) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  sMasterConfig.MasterOutputTrigger = TIM_TRGO_RESET;
+  sMasterConfig.MasterSlaveMode = TIM_MASTERSLAVEMODE_DISABLE;
+  if (HAL_TIMEx_MasterConfigSynchronization(&htim1, &sMasterConfig) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  sConfigOC.OCMode = TIM_OCMODE_TIMING;
+  sConfigOC.Pulse = 0;
+  sConfigOC.OCPolarity = TIM_OCPOLARITY_HIGH;
+  sConfigOC.OCNPolarity = TIM_OCNPOLARITY_HIGH;
+  sConfigOC.OCFastMode = TIM_OCFAST_DISABLE;
+  sConfigOC.OCIdleState = TIM_OCIDLESTATE_RESET;
+  sConfigOC.OCNIdleState = TIM_OCNIDLESTATE_RESET;
+  if (HAL_TIM_OC_ConfigChannel(&htim1, &sConfigOC, TIM_CHANNEL_1) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  sBreakDeadTimeConfig.OffStateRunMode = TIM_OSSR_DISABLE;
+  sBreakDeadTimeConfig.OffStateIDLEMode = TIM_OSSI_DISABLE;
+  sBreakDeadTimeConfig.LockLevel = TIM_LOCKLEVEL_OFF;
+  sBreakDeadTimeConfig.DeadTime = 0;
+  sBreakDeadTimeConfig.BreakState = TIM_BREAK_DISABLE;
+  sBreakDeadTimeConfig.BreakPolarity = TIM_BREAKPOLARITY_HIGH;
+  sBreakDeadTimeConfig.AutomaticOutput = TIM_AUTOMATICOUTPUT_DISABLE;
+  if (HAL_TIMEx_ConfigBreakDeadTime(&htim1, &sBreakDeadTimeConfig) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  /* USER CODE BEGIN TIM1_Init 2 */
+  /* TIM1 runs at 64 MHz. Divide by 6400 and count 100 ticks per update (10 ms). */
+  __HAL_TIM_SET_PRESCALER(&htim1, 6399U);
+  __HAL_TIM_SET_AUTORELOAD(&htim1, 99U);
+  if (HAL_TIM_GenerateEvent(&htim1, TIM_EVENTSOURCE_UPDATE) != HAL_OK)
+  {
+    Error_Handler();
+  }
+
+  /* USER CODE END TIM1_Init 2 */
+
+}
+
+/**
+  * @brief USART1 Initialization Function
+  * @param None
+  * @retval None
+  */
+static void MX_USART1_UART_Init(void)
+{
+
+  /* USER CODE BEGIN USART1_Init 0 */
+
+  /* USER CODE END USART1_Init 0 */
+
+  /* USER CODE BEGIN USART1_Init 1 */
+
+  /* USER CODE END USART1_Init 1 */
+  huart1.Instance = USART1;
+  huart1.Init.BaudRate = 115200;
+  huart1.Init.WordLength = UART_WORDLENGTH_8B;
+  huart1.Init.StopBits = UART_STOPBITS_1;
+  huart1.Init.Parity = UART_PARITY_NONE;
+  huart1.Init.Mode = UART_MODE_TX_RX;
+  huart1.Init.HwFlowCtl = UART_HWCONTROL_NONE;
+  huart1.Init.OverSampling = UART_OVERSAMPLING_16;
+  if (HAL_UART_Init(&huart1) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  /* USER CODE BEGIN USART1_Init 2 */
+
+  /* USER CODE END USART1_Init 2 */
+
+}
+
+/**
+  * Enable DMA controller clock
+  */
+static void MX_DMA_Init(void)
+{
+
+  /* DMA controller clock enable */
+  __HAL_RCC_DMA1_CLK_ENABLE();
+
+  /* DMA interrupt init */
+  /* DMA1_Channel7_IRQn interrupt configuration */
+  HAL_NVIC_SetPriority(DMA1_Channel7_IRQn, 0, 0);
+  HAL_NVIC_EnableIRQ(DMA1_Channel7_IRQn);
+
+}
+
+/**
   * @brief GPIO Initialization Function
   * @param None
   * @retval None
@@ -246,6 +417,86 @@ static void MX_GPIO_Init(void)
 }
 
 /* USER CODE BEGIN 4 */
+void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
+{
+  if (htim != &htim1)
+  {
+    return;
+  }
+
+#if DEBUG_MODE
+  ++bno055_timer_ticks;
+#else
+  if (imu_state != IMU_IDLE || HAL_I2C_GetState(&hi2c1) != HAL_I2C_STATE_READY ||
+      __HAL_I2C_GET_FLAG(&hi2c1, I2C_FLAG_BUSY))
+  {
+    ++imu_skipped_ticks;
+    if (imu_state == IMU_READING && HAL_GetTick() - imu_started_ms >= IMU_READ_TIMEOUT_MS)
+    {
+      ++imu_timeout_count;
+      FailImuRead(HAL_TIMEOUT, HAL_I2C_GetError(&hi2c1) | HAL_I2C_ERROR_TIMEOUT);
+    }
+    return;
+  }
+
+  /* The F1 HAL checks BUSY in a loop. Enter it only with an idle bus. */
+  imu_started_ms = HAL_GetTick();
+  imu_state = IMU_READING;
+  HAL_StatusTypeDef status = BNO055_ReadRegistersIT(&hi2c1, BNO055_REG_ACC_X_LSB,
+                                                  imu_rx_buffer, sizeof(imu_rx_buffer));
+  if (status != HAL_OK)
+  {
+    FailImuRead(status, HAL_I2C_GetError(&hi2c1));
+  }
+#endif
+}
+
+#if !DEBUG_MODE
+/* TIM1 and I2C use the same preemption priority, so the callbacks cannot nest. */
+void HAL_I2C_MemRxCpltCallback(I2C_HandleTypeDef *hi2c)
+{
+  if (hi2c != &hi2c1 || imu_state != IMU_READING)
+  {
+    return;
+  }
+
+  data_count = 0;
+  gyro_data_count = 0;
+  for (uint8_t i = 0; i < sizeof(data); ++i)
+  {
+    data[i] = imu_rx_buffer[i];
+  }
+  rawx = BNO055_DecodeAxis(&imu_rx_buffer[0]);
+  rawy = BNO055_DecodeAxis(&imu_rx_buffer[2]);
+  rawz = BNO055_DecodeAxis(&imu_rx_buffer[4]);
+  ax = BNO055_AccelerationToMps2(rawx);
+  ay = BNO055_AccelerationToMps2(rawy);
+  az = BNO055_AccelerationToMps2(rawz);
+
+  /* Bytes between the accelerometer and gyroscope belong to the magnetometer. */
+  const uint8_t *gyro = &imu_rx_buffer[IMU_GYRO_OFFSET];
+  raw_wx = BNO055_DecodeAxis(&gyro[0]);
+  raw_wy = BNO055_DecodeAxis(&gyro[2]);
+  raw_wz = BNO055_DecodeAxis(&gyro[4]);
+  wx = BNO055_AngularVelocityToDps(raw_wx);
+  wy = BNO055_AngularVelocityToDps(raw_wy);
+  wz = BNO055_AngularVelocityToDps(raw_wz);
+
+  data_count = BNO055_ACC_BYTE_COUNT;
+  gyro_data_count = BNO055_GYRO_BYTE_COUNT;
+  ++imu_sample_count;
+  BNO055_RecordI2CResult(HAL_OK, HAL_I2C_ERROR_NONE);
+  imu_state = IMU_IDLE;
+}
+
+void HAL_I2C_ErrorCallback(I2C_HandleTypeDef *hi2c)
+{
+  if (hi2c == &hi2c1 && imu_state == IMU_READING)
+  {
+    FailImuRead(HAL_ERROR, HAL_I2C_GetError(hi2c));
+  }
+}
+#endif
 
 /* USER CODE END 4 */
 
