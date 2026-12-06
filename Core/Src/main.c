@@ -21,6 +21,7 @@
 
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
+#include <stdbool.h>
 #include "bno055.h"
 #if DEBUG_MODE
 #include "bno055_test.h"
@@ -44,7 +45,6 @@
 
 /* Private variables ---------------------------------------------------------*/
 I2C_HandleTypeDef hi2c1;
-DMA_HandleTypeDef hdma_i2c1_rx;
 
 TIM_HandleTypeDef htim1;
 
@@ -60,7 +60,8 @@ enum
 {
   IMU_GYRO_OFFSET = BNO055_REG_GYR_X_LSB - BNO055_REG_ACC_X_LSB,
   IMU_BURST_SIZE = IMU_GYRO_OFFSET + BNO055_GYRO_BYTE_COUNT,
-  IMU_READ_TIMEOUT_MS = 30
+  IMU_READ_TIMEOUT_MS = 30,
+  IMU_IDLE_BUSY_TIMEOUT_MS = 30
 };
 
 typedef enum
@@ -72,6 +73,8 @@ typedef enum
 
 static uint8_t imu_rx_buffer[IMU_BURST_SIZE];
 static uint32_t imu_started_ms;
+static uint32_t imu_idle_busy_since_ms;
+static bool imu_idle_busy_tracking;
 static volatile ImuAcquisitionState imu_state;
 volatile uint32_t imu_sample_count, imu_skipped_ticks, imu_timeout_count;
 
@@ -91,7 +94,6 @@ volatile float wx, wy, wz; /* Angular velocity in degrees/s. */
 /* Private function prototypes -----------------------------------------------*/
 void SystemClock_Config(void);
 static void MX_GPIO_Init(void);
-static void MX_DMA_Init(void);
 static void MX_I2C1_Init(void);
 static void MX_TIM1_Init(void);
 static void MX_USART1_UART_Init(void);
@@ -158,7 +160,6 @@ int main(void)
 
   /* Initialize all configured peripherals */
   MX_GPIO_Init();
-  MX_DMA_Init();
   MX_I2C1_Init();
   MX_TIM1_Init();
   MX_USART1_UART_Init();
@@ -381,22 +382,6 @@ static void MX_USART1_UART_Init(void)
 }
 
 /**
-  * Enable DMA controller clock
-  */
-static void MX_DMA_Init(void)
-{
-
-  /* DMA controller clock enable */
-  __HAL_RCC_DMA1_CLK_ENABLE();
-
-  /* DMA interrupt init */
-  /* DMA1_Channel7_IRQn interrupt configuration */
-  HAL_NVIC_SetPriority(DMA1_Channel7_IRQn, 0, 0);
-  HAL_NVIC_EnableIRQ(DMA1_Channel7_IRQn);
-
-}
-
-/**
   * @brief GPIO Initialization Function
   * @param None
   * @retval None
@@ -431,8 +416,20 @@ void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
       __HAL_I2C_GET_FLAG(&hi2c1, I2C_FLAG_BUSY))
   {
     ++imu_skipped_ticks;
-    if (imu_state == IMU_READING && HAL_GetTick() - imu_started_ms >= IMU_READ_TIMEOUT_MS)
+    const uint32_t now = HAL_GetTick();
+    if (imu_state == IMU_IDLE && !imu_idle_busy_tracking)
     {
+      imu_idle_busy_since_ms = now;
+      imu_idle_busy_tracking = true;
+    }
+
+    const bool read_timed_out = imu_state == IMU_READING &&
+                                now - imu_started_ms >= IMU_READ_TIMEOUT_MS;
+    const bool idle_timed_out = imu_state == IMU_IDLE &&
+                                now - imu_idle_busy_since_ms >= IMU_IDLE_BUSY_TIMEOUT_MS;
+    if (read_timed_out || idle_timed_out)
+    {
+      imu_idle_busy_tracking = false;
       ++imu_timeout_count;
       FailImuRead(HAL_TIMEOUT, HAL_I2C_GetError(&hi2c1) | HAL_I2C_ERROR_TIMEOUT);
     }
@@ -440,6 +437,7 @@ void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
   }
 
   /* The F1 HAL checks BUSY in a loop. Enter it only with an idle bus. */
+  imu_idle_busy_tracking = false;
   imu_started_ms = HAL_GetTick();
   imu_state = IMU_READING;
   HAL_StatusTypeDef status = BNO055_ReadRegistersIT(&hi2c1, BNO055_REG_ACC_X_LSB,
